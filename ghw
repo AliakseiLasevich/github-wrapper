@@ -1,0 +1,1170 @@
+#!/usr/bin/env python3
+"""ghw - multi-account wrapper around git + GitHub CLI.
+
+Pick an account per command (interactive picker or --as), then run git/gh
+with that account's token, SSH key and commit identity, without touching
+global git/gh config.
+
+Usage:
+    ghw pull | push | fetch | commit -m "..." | clone <url> ...
+    ghw api user | pr create | issue list | repo view ...
+    ghw add <login> | ghw list | ghw switch <login> | ghw remove <login>
+    ghw create <name> [--private] [--description TEXT]   # new GitHub repo
+    ghw setup-ssh <login>   # generate key, register it on GitHub, resume
+    ghw status | ghw doctor | ghw whoami
+    ghw --as <login> pull        # skip the picker
+    ghw --no-ask pull            # use default / last-used account
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import termios
+import tty
+import webbrowser
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ghw"
+ACCOUNTS_FILE = CONFIG_DIR / "accounts.yml"
+STATE_FILE = CONFIG_DIR / "state.json"
+
+GIT_OPS = {
+    "pull", "push", "fetch", "clone", "commit", "log", "status", "branch",
+    "checkout", "switch", "diff", "add", "reset", "rebase", "merge", "tag",
+    "remote", "stash", "show", "blame", "rev-parse", "ls-remote",
+}
+# git ops that need a network/identity context; others just run plain git.
+GIT_NEEDS_ACCOUNT = {"pull", "push", "fetch", "clone", "commit", "ls-remote"}
+# Ops that actually talk to GitHub over SSH (commit is local-only).
+GIT_NETWORK = {"pull", "push", "fetch", "clone", "ls-remote"}
+GH_OPS = {"api", "pr", "issue", "repo", "release", "gist", "run", "workflow",
+          "auth", "browse", "search", "label", "project", "secret", "variable",
+          "ssh-key", "gpg-key", "codespace", "extension", "cache", "attestation",
+          "alias", "config", "completion", "help", "version", "status", "ruleset",
+          "agent-task", "exec", "skill", "copilot"}
+
+
+# ---------------------------------------------------------------- storage
+
+def load_accounts():
+    """Return list of dicts: login, email, name, ssh_key, ssh_host, protocol."""
+    if not ACCOUNTS_FILE.exists():
+        return []
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+    if yaml:
+        try:
+            data = yaml.safe_load(ACCOUNTS_FILE.read_text()) or {}
+        except Exception:
+            return []
+        return data.get("accounts", []) if isinstance(data, dict) else []
+    # Fallback: tiny hand-rolled parser for the format ghw writes.
+    accounts, cur = [], None
+    for line in ACCOUNTS_FILE.read_text().splitlines():
+        if line.strip() == "- login:" or line.startswith("  - login:"):
+            if cur: accounts.append(cur)
+            cur = {"login": line.split(":", 1)[1].strip().strip("'\"")}
+        elif cur and ":" in line and line.startswith("    "):
+            k, _, v = line.strip().partition(":")
+            cur[k.strip()] = v.strip().strip("'\"")
+    if cur: accounts.append(cur)
+    return accounts
+
+
+def save_accounts(accounts):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+    if yaml:
+        ACCOUNTS_FILE.write_text(
+            yaml.safe_dump({"accounts": accounts}, sort_keys=False))
+    else:
+        lines = ["accounts:"]
+        for a in accounts:
+            lines.append(f"  - login: {a['login']}")
+            for k in ("name", "email", "ssh_key", "ssh_host", "protocol"):
+                if a.get(k):
+                    lines.append(f"    {k}: {a[k]}")
+        ACCOUNTS_FILE.write_text("\n".join(lines) + "\n")
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def get_account(login, accounts=None):
+    accounts = load_accounts() if accounts is None else accounts
+    for a in accounts:
+        if a["login"].lower() == login.lower():
+            return a
+    return None
+
+
+# ---------------------------------------------------------------- gh helpers
+
+def run(cmd, env=None, capture=False, check=False):
+    r = subprocess.run(cmd, env=env, capture_output=capture,
+                       text=True if capture else None)
+    if check and r.returncode:
+        raise SystemExit(f"command failed: {' '.join(cmd)}")
+    return r
+
+
+def gh_token(login):
+    """Token for a gh-managed account, or None if not logged in via gh."""
+    r = run(["gh", "auth", "token", "--user", login], capture=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def gh_logins():
+    r = run(["gh", "auth", "status"], capture=True)
+    return re.findall(r"account (\S+) \(", r.stdout + r.stderr)
+
+
+def detect_account(login, interactive=True):
+    """Build an account record for `login`, probing gh and ~/.ssh."""
+    acct = {"login": login, "protocol": "ssh"}
+    r = run(["gh", "api", "user", "--jq", ".login"], capture=True,
+            env={**os.environ, "GH_TOKEN": gh_token(login) or ""})
+    if r.returncode == 0 and r.stdout.strip().lower() == login.lower():
+        acct["protocol"] = "ssh"
+    # SSH key / host from ~/.ssh/config
+    cfg = Path.home() / ".ssh" / "config"
+    if cfg.exists():
+        blocks, cur = [], None
+        for line in cfg.read_text().splitlines():
+            if line.startswith("Host "):
+                cur = {"hosts": line.split()[1:]}
+                blocks.append(cur)
+            elif cur and line.strip():
+                k, _, v = line.strip().partition(" ")
+                cur[k.lower()] = v.strip()
+        gh_blocks = [b for b in blocks
+                     if any(h == "github.com" or h.startswith("github.com-")
+                            for h in b["hosts"])]
+        # Prefer an alias that mentions the login (e.g. github.com-vg for
+        # vectorgram-ai), else the plain github.com block.
+        def score(b):
+            host = b["hosts"][0]
+            frag = host.removeprefix("github.com-").lower()
+            return (2 if host == "github.com" else 0) + \
+                   (1 if frag and frag in login.lower() else 0)
+        plain = [b for b in gh_blocks if b["hosts"][0] == "github.com"]
+        if plain:
+            b = plain[0]
+            if b.get("identityfile"):
+                acct["ssh_key"] = b["identityfile"].replace("~", str(Path.home()))
+        elif gh_blocks:
+            # Only aliases exist (e.g. github.com-vg). Use one only if it
+            # looks like it belongs to this login; otherwise leave the
+            # default key lookup (ssh tries ~/.ssh/id_* in order).
+            best = max(gh_blocks, key=score)
+            if best["hosts"][0].removeprefix("github.com-").lower() in login.lower():
+                if best.get("identityfile"):
+                    acct["ssh_key"] = best["identityfile"].replace("~", str(Path.home()))
+                acct["ssh_host"] = best["hosts"][0]
+    # Fallback: guess a key by login fragment
+    if not acct.get("ssh_key"):
+        ssh = Path.home() / ".ssh"
+        for cand in sorted(ssh.glob("id_*")):
+            if not cand.name.endswith(".pub") and login.lower()[:4] in cand.name.lower():
+                acct["ssh_key"] = str(cand)
+                break
+    # Ask for identity (only when interactive and a tty)
+    if interactive and sys.stdin.isatty():
+        acct["name"] = input(f"name for {login} [{login}]: ").strip() or login
+        acct["email"] = input(f"email for {login} [press Enter to skip]: ").strip()
+        if not acct.get("ssh_key"):
+            acct["ssh_key"] = input("ssh key path [Enter=none]: ").strip()
+        if not acct.get("ssh_host"):
+            acct["ssh_host"] = input("ssh host alias [Enter=github.com]: ").strip()
+    return {k: v for k, v in acct.items() if v}
+
+
+# ---------------------------------------------------------------- menu
+
+def _read_key():
+    """Read one keypress (arrow keys as 'UP'/'DOWN', else single char)."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            nxt = sys.stdin.read(2)
+            return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT"}.get(nxt, "ESC")
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _draw(lines, prev):
+    """Redraw `lines` in place over the previous `prev` rendered lines."""
+    if prev:
+        sys.stdout.write(f"\x1b[{prev}A")
+    for line in lines:
+        sys.stdout.write("\x1b[2K\r" + line + "\n")
+    if len(lines) < prev:
+        for _ in range(prev - len(lines)):
+            sys.stdout.write("\x1b[2K\n")
+        sys.stdout.write(f"\x1b[{prev - len(lines)}A")
+    sys.stdout.flush()
+    return len(lines)
+
+
+def _erase(n):
+    """Clear `n` previously drawn lines, leaving the cursor at the top."""
+    if n <= 0:
+        return
+    sys.stdout.write(f"\x1b[{n}A")
+    for i in range(n):
+        sys.stdout.write("\x1b[2K\r")
+        if i < n - 1:
+            sys.stdout.write("\n")
+    if n > 1:
+        sys.stdout.write(f"\x1b[{n - 1}A")
+    sys.stdout.flush()
+
+
+def menu(title, items, default=0):
+    """Arrow-key menu. Returns chosen index, or None on q/Esc/Ctrl-C.
+
+    items: list of (label, value) or plain strings.
+    Falls back to a numbered prompt when stdin is not a TTY.
+    """
+    labels = [it[0] if isinstance(it, tuple) else it for it in items]
+    if not sys.stdin.isatty():
+        print(f"\n{title}")
+        for i, label in enumerate(labels, 1):
+            print(f"  {i}) {label}")
+        while True:
+            try:
+                ans = input(f"Choose [1-{len(labels)}] (q=quit): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print(); return None
+            if ans == "q":
+                return None
+            if ans.isdigit() and 1 <= int(ans) <= len(labels):
+                return int(ans) - 1
+            print("  Invalid choice, try again.")
+    idx = max(0, min(default, len(labels) - 1))
+    prev = 0  # lines drawn by the previous render
+    while True:
+        lines = ["", title]
+        lines += [f"  {'▸ ' if i == idx else '  '}{label}"
+                  for i, label in enumerate(labels)]
+        lines.append("  ↑/↓ to move, Enter to choose, q to quit")
+        prev = _draw(lines, prev)
+        try:
+            key = _read_key()
+        except KeyboardInterrupt:
+            _erase(prev); return None
+        if key == "UP":
+            idx = (idx - 1) % len(labels)
+        elif key == "DOWN":
+            idx = (idx + 1) % len(labels)
+        elif key in ("\r", "\n"):
+            _erase(prev); return idx
+        elif key in ("q", "Q", "ESC", "\x03"):
+            _erase(prev); return None
+        elif key.isdigit() and 1 <= int(key) <= len(labels):
+            _erase(prev); return int(key) - 1
+
+
+def ask(prompt, default=""):
+    """input() with graceful Ctrl-C/EOF -> None."""
+    try:
+        ans = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print(); return None
+    return ans or default
+
+
+def pick_account(accounts, prompt="Which account?"):
+    if not accounts:
+        die("No accounts configured. Run: ghw add <login>")
+    if len(accounts) == 1:
+        return accounts[0]
+    if shutil.which("fzf") and sys.stdin.isatty():
+        lines = "\n".join(a["login"] for a in accounts)
+        r = subprocess.run(["fzf", "--prompt", f"{prompt} ", "--height", "40%"],
+                           input=lines, capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            acct = get_account(r.stdout.strip(), accounts)
+            if acct:
+                return acct
+    state = load_state()
+    default = next((i for i, a in enumerate(accounts)
+                    if a["login"] == state.get("last")), 0)
+    idx = menu(prompt, [(f"{a['login']}" + (f"  ({a.get('email')})" if a.get("email") else ""), a)
+                        for a in accounts], default=default)
+    if idx is None:
+        sys.exit(0)
+    return accounts[idx]
+
+
+def die(msg):
+    print(f"ghw: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def repo_pinned_account():
+    """Account pinned for the current repo via .git/config ghw.account."""
+    r = run(["git", "config", "--local", "--get", "ghw.account"], capture=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def resolve_account(as_login, no_ask):
+    accounts = load_accounts()
+    if not accounts:
+        # Auto-discover from gh on first use.
+        for login in gh_logins():
+            if not get_account(login, accounts):
+                accounts.append(detect_account(login, interactive=False))
+        if accounts:
+            save_accounts(accounts)
+        else:
+            die("No accounts found. Run: ghw add <login>  (or: gh auth login)")
+    if as_login:
+        acct = get_account(as_login, accounts)
+        if not acct:
+            die(f"unknown account '{as_login}'. Known: "
+                + ", ".join(a["login"] for a in accounts))
+        return acct
+    # Repo pin wins, then global default, then last-used (with --no-ask).
+    state = load_state()
+    for login in (repo_pinned_account(), state.get("default"), state.get("last")):
+        if login and no_ask:
+            acct = get_account(login, accounts)
+            if acct:
+                return acct
+    if no_ask and len(accounts) == 1:
+        return accounts[0]
+    # Interactive: suggest pin/default but still let the user pick.
+    hint = repo_pinned_account() or state.get("default")
+    if hint and get_account(hint, accounts):
+        return get_account(hint, accounts)
+    return pick_account(accounts)
+
+
+# ---------------------------------------------------------------- execution
+
+def build_env(acct):
+    env = dict(os.environ)
+    token = gh_token(acct["login"])
+    if token:
+        env["GH_TOKEN"] = token
+        env.pop("GITHUB_TOKEN", None)
+    if acct.get("ssh_key") and Path(acct["ssh_key"]).exists():
+        env["GIT_SSH_COMMAND"] = f"ssh -i {acct['ssh_key']} -o IdentitiesOnly=yes"
+    return env
+
+
+def git_env_args(acct, cmd):
+    """-c overrides applied only to this invocation."""
+    args = []
+    if acct.get("name"):
+        args += ["-c", f"user.name={acct['name']}"]
+    if acct.get("email"):
+        args += ["-c", f"user.email={acct['email']}"]
+    if acct.get("ssh_host") and acct.get("ssh_host") != "github.com":
+        # Rewrite git@github.com:owner/ -> git@<ssh_host>:owner/
+        args += ["-c", f"url.git@{acct['ssh_host']}:.insteadOf=git@github.com:"]
+    return args
+
+
+# ---------------------------------------------------------------- ssh setup
+
+def update_account(acct):
+    accounts = load_accounts()
+    for i, a in enumerate(accounts):
+        if a["login"].lower() == acct["login"].lower():
+            accounts[i] = acct
+            save_accounts(accounts)
+            return
+    accounts.append(acct)
+    save_accounts(accounts)
+
+
+def key_slug(login):
+    return re.sub(r"[^a-z0-9]+", "-", login.lower()).strip("-") or "account"
+
+
+def pubkey_fingerprint(pub_text):
+    """First two fields of a .pub line (type + base64) - identity of a key."""
+    parts = pub_text.split()
+    return " ".join(parts[:2]) if len(parts) >= 2 else pub_text.strip()
+
+
+def read_pubkey(key_path):
+    pub = Path(str(key_path) + ".pub")
+    if pub.exists():
+        return pub.read_text().strip()
+    r = run(["ssh-keygen", "-y", "-f", str(key_path)], capture=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def generate_key(acct):
+    if not shutil.which("ssh-keygen"):
+        die("ssh-keygen not found - install openssh-client")
+    path = Path.home() / ".ssh" / f"id_ed25519_{key_slug(acct['login'])}"
+    if path.exists():
+        return path
+    (Path.home() / ".ssh").mkdir(mode=0o700, exist_ok=True)
+    r = run(["ssh-keygen", "-t", "ed25519", "-f", str(path), "-N", "",
+             "-C", f"{acct['login']}@ghw"], capture=True)
+    if r.returncode:
+        print(r.stdout + r.stderr, end="")
+        die(f"ssh-keygen failed for {acct['login']}")
+    os.chmod(path, 0o600)
+    return path
+
+
+def ensure_ssh_host_block(acct):
+    host = acct.get("ssh_host")
+    if not host or host == "github.com":
+        return
+    cfg = Path.home() / ".ssh" / "config"
+    existing = cfg.read_text() if cfg.exists() else ""
+    if re.search(rf"^Host\s+{re.escape(host)}\s*$", existing, re.M):
+        return
+    block = (f"\nHost {host}\n\tHostName github.com\n\tUser git\n"
+             f"\tIdentityFile {acct.get('ssh_key', '')}\n\tIdentitiesOnly yes\n")
+    with open(cfg, "a") as f:
+        f.write(block)
+    print(f"  Added Host {host} to ~/.ssh/config")
+
+
+def gh_user_keys(acct, ttl=300):
+    """Cached list of the account's public keys on GitHub (5 min)."""
+    state = load_state()
+    cached = state.get("keys_cache", {}).get(acct["login"])
+    import time as _time
+    if cached and _time.time() - cached.get("ts", 0) < ttl:
+        return cached["keys"]
+    env = build_env(acct)
+    if not env.get("GH_TOKEN"):
+        return None
+    r = run(["gh", "api", "user/keys", "--jq", ".[].key"], env=env, capture=True)
+    if r.returncode != 0:
+        return None
+    keys = r.stdout.splitlines()
+    state.setdefault("keys_cache", {})[acct["login"]] = {
+        "ts": _time.time(), "keys": keys}
+    save_state(state)
+    return keys
+
+
+def token_info(login):
+    """(login_ok, scopes) for a gh-managed account, via gh auth status."""
+    r = run(["gh", "auth", "status"], capture=True)
+    out = r.stdout + r.stderr
+    block = re.search(rf"account {re.escape(login)} \(.*?\n(.*?)(?=\n\n|\Z)",
+                      out, re.S)
+    if not block:
+        return False, ""
+    scopes = re.search(r"Token scopes: (.+)", block.group(1))
+    return True, (scopes.group(1) if scopes else "")
+
+
+def key_on_github(acct, pubkey):
+    keys = gh_user_keys(acct)
+    if keys is None:
+        return False
+    fp = pubkey_fingerprint(pubkey)
+    return any(pubkey_fingerprint(k) == fp for k in keys)
+
+
+def add_key_via_gh(acct, pubkey):
+    """Try to register the key via the API (needs admin:public_key scope)."""
+    env = build_env(acct)
+    if not env.get("GH_TOKEN"):
+        return False
+    r = run(["gh", "api", "-X", "POST", "user/keys",
+             "-f", f"title=ghw-{acct['login']}", "-f", f"key={pubkey}"],
+            env=env, capture=True)
+    return r.returncode == 0
+
+
+def ssh_auth_ok(acct):
+    host = acct.get("ssh_host") or "github.com"
+    key = acct.get("ssh_key")
+    if not key or not Path(key).exists():
+        return False
+    try:
+        r = subprocess.run(
+            ["ssh", "-T", "-i", key, "-o", "IdentitiesOnly=yes",
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"git@{host}"],
+            capture_output=True, text=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return "successfully authenticated" in (r.stdout + r.stderr)
+
+
+def ensure_ssh(acct, interactive=None):
+    """Make sure `acct` has an SSH key registered on GitHub, then return.
+
+    Generates a key if missing, tries the gh API, otherwise shows the
+    public key + GitHub settings link and waits for «продолжи» before
+    verifying (via gh API or ssh -T) and continuing.
+    """
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    key = acct.get("ssh_key")
+    if not key or not Path(key).exists():
+        # Reuse an existing local key before generating a new one: check
+        # candidates (per-account, then the default) against GitHub.
+        slug = key_slug(acct["login"])
+        for cand in (Path.home() / ".ssh" / f"id_ed25519_{slug}",
+                     Path.home() / ".ssh" / "id_ed25519",
+                     Path.home() / ".ssh" / "id_rsa"):
+            if cand.exists() and read_pubkey(cand) and \
+                    key_on_github(acct, read_pubkey(cand)):
+                print(f"  ✓ Reusing existing SSH key {cand} for {acct['login']}")
+                key = str(cand)
+                break
+        if not key or not Path(key).exists():
+            print(f"\ngh-ssh: no local SSH key for {acct['login']} - generating one…")
+            key = str(generate_key(acct))
+        acct["ssh_key"] = key
+        update_account(acct)  # persist immediately, even if user quits below
+    pubkey = read_pubkey(key)
+    if not pubkey:
+        die(f"cannot read public key for {key}")
+    if not acct.get("ssh_host") and interactive:
+        ans = input(f"Separate SSH host alias for {acct['login']}? "
+                    f"[github.com-{key_slug(acct['login'])} / Enter=no]: ").strip()
+        if ans:
+            acct["ssh_host"] = ans
+    ensure_ssh_host_block(acct)
+    if key_on_github(acct, pubkey):
+        update_account(acct)
+        return acct
+    if add_key_via_gh(acct, pubkey):
+        print(f"  ✓ SSH key registered for {acct['login']} via gh")
+        update_account(acct)
+        return acct
+    url = f"https://github.com/{acct['login']}/settings/keys/new"
+    print(f"\n{'=' * 60}")
+    print(f"SSH key for {acct['login']} is not on GitHub yet.")
+    print(f"Add this public key:\n\n  {pubkey}\n")
+    print(f"  URL: {url}")
+    print(f"  Local key: {key}")
+    print(f"{'=' * 60}")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    if not interactive:
+        update_account(acct)
+        die("no TTY to wait for «продолжи». Re-run in a terminal, or add the "
+            f"key manually at {url} and retry.")
+    for attempt in range(1, 6):
+        try:
+            ans = input(f"Added the key? Press Enter / «продолжи» to continue "
+                        f"(q=quit) [{attempt}/5]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(); sys.exit(130)
+        if ans == "q":
+            sys.exit(0)
+        if key_on_github(acct, pubkey) or ssh_auth_ok(acct):
+            print(f"  ✓ SSH key accepted for {acct['login']}")
+            update_account(acct)
+            return acct
+        print("  Key not visible yet - check it was saved on GitHub, try again.")
+    die("SSH key still not accepted. Aborting.")
+
+
+def run_git(acct, args, skip_ssh=False):
+    if args and args[0] in GIT_NETWORK and not skip_ssh:
+        acct = ensure_ssh(acct)
+    env = build_env(acct)
+    cmd = ["git"] + git_env_args(acct, args) + args
+    if args[0] in ("clone", "remote") and acct.get("ssh_host"):
+        # clone/remote add: rewrite URL to the account's SSH host
+        cmd = rewrite_urls(cmd, acct)
+    r = subprocess.run(cmd, env=env)
+    if r.returncode and args and args[0] in ("pull", "push", "fetch", "clone") \
+            and not skip_ssh and gh_token(acct["login"]):
+        idx = menu("SSH failed. Retry over HTTPS (token) instead?",
+                   ["Yes, use HTTPS", "No, keep SSH"])
+        if idx == 0:
+            https_args = [re.sub(r"^git@[^:]+:", "https://github.com/",
+                                 a, count=1) if a.startswith("git@") else a
+                          for a in args]
+            env2 = build_env(acct)
+            env2.pop("GIT_SSH_COMMAND", None)
+            env2["GIT_TERMINAL_PROMPT"] = "0"
+            return subprocess.run(["git"] + git_env_args(acct, https_args)
+                                  + https_args, env=env2).returncode
+    if r.returncode and args and args[0] in ("pull", "push", "fetch"):
+        repo = _remote_owner_repo()
+        if repo:
+            good = suggest_account_for_repo(repo)
+            if good and not any(a["login"] == acct["login"] for a in good):
+                print(f"\nNo access to {repo} as {acct['login']}. "
+                      "Accounts with access:")
+                for a in good:
+                    print(f"  • {a['login']}")
+                idx = menu("Retry with another account?", good + ["Cancel"])
+                if idx is not None and idx < len(good):
+                    other = good[idx]
+                    print(f"Retrying as {other['login']}…")
+                    return run_git(other, args, skip_ssh=skip_ssh)
+    return r.returncode
+
+
+def rewrite_urls(cmd, acct):
+    host = acct.get("ssh_host")
+    if not host or host == "github.com":
+        return cmd
+    out = []
+    for part in cmd:
+        if part.startswith("git@github.com:"):
+            out.append(part.replace("git@github.com:", f"git@{host}:", 1))
+        elif part.startswith("https://github.com/"):
+            out.append(part.replace("https://github.com/", f"git@{host}:", 1))
+        else:
+            out.append(part)
+    return out
+
+
+def run_gh(acct, args):
+    env = build_env(acct)
+    if not env.get("GH_TOKEN"):
+        die(f"no gh token for '{acct['login']}' - run: gh auth login --user {acct['login']}")
+    return subprocess.run(["gh"] + args, env=env).returncode
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_add(login, non_interactive=False, overrides=None):
+    if get_account(login):
+        die(f"'{login}' is already configured")
+    acct = detect_account(login, interactive=not non_interactive)
+    for k, v in (overrides or {}).items():
+        if v:
+            acct[k] = v
+    accounts = load_accounts()
+    accounts.append(acct)
+    save_accounts(accounts)
+    print(f"Added {acct['login']}"
+          + (f" (key: {acct['ssh_key']})" if acct.get("ssh_key") else "")
+          + (f" (host: {acct['ssh_host']})" if acct.get("ssh_host") else ""))
+    if not gh_token(login):
+        print(f"  Note: no gh token for {login}. Run: gh auth login --user {login}")
+    else:
+        ok, scopes = token_info(login)
+        if not ok:
+            print(f"  Note: gh does not report a session for {login}. "
+                  f"Run: gh auth login --user {login}")
+        elif "admin:public_key" not in scopes:
+            print(f"  Note: token for {login} lacks admin:public_key - "
+                  "SSH keys will be added manually (or re-login with that scope).")
+    if not acct.get("ssh_key") and sys.stdin.isatty() and not non_interactive:
+        ensure_ssh(acct)
+    elif not acct.get("ssh_key"):
+        print(f"  Note: no SSH key yet. Run: ghw setup-ssh {login}")
+
+
+def cmd_remove(login):
+    accounts = load_accounts()
+    acct = get_account(login, accounts)
+    if not acct:
+        die(f"unknown account '{login}'")
+    save_accounts([a for a in accounts if a is not acct])
+    print(f"Removed {acct['login']}")
+
+
+def cmd_list():
+    accounts = load_accounts()
+    if not accounts:
+        print("No accounts. Run: ghw add <login>  or  gh auth login")
+        return
+    active = run(["gh", "auth", "status"], capture=True)
+    active_login = re.search(r"Active account: true", active.stdout + active.stderr)
+    for a in accounts:
+        tok = "token ✓" if gh_token(a["login"]) else "token ✗"
+        key = a.get("ssh_key", "-")
+        print(f"  {a['login']:<24} {tok:<8} key={key}"
+              + (f"  email={a['email']}" if a.get("email") else ""))
+
+
+def cmd_switch(login):
+    acct = get_account(login)
+    if not acct:
+        die(f"unknown account '{login}'")
+    if not gh_token(login):
+        die(f"no gh token for {login} - run: gh auth login --user {login}")
+    r = run(["gh", "auth", "switch", "--user", login], capture=True)
+    if r.returncode:
+        print(r.stdout + r.stderr, end="")
+        die("gh auth switch failed")
+    state = load_state(); state["last"] = login; save_state(state)
+    print(f"Switched active gh account to {login}")
+
+
+def cmd_status():
+    accounts = load_accounts()
+    print(f"ghw accounts: {len(accounts)}")
+    cmd_list()
+    print()
+    print("git (current repo):")
+    r = run(["git", "status", "-sb"], capture=True)
+    print((r.stdout or r.stderr or "not a git repo").rstrip())
+    r = run(["git", "config", "--local", "--list"], capture=True)
+    for line in (r.stdout or "").splitlines():
+        if line.startswith(("user.", "remote.")):
+            print(" ", line)
+
+
+def cmd_doctor(fix=False):
+    ok = True
+    def check(label, cond, hint="", fixer=None):
+        nonlocal ok
+        print(f"  {'✓' if cond else '✗'} {label}" + (f"  ({hint})" if not cond and hint else ""))
+        if not cond and fix and fixer:
+            fixer()
+        ok = ok and bool(cond)
+    print("ghw doctor" + (" --fix" if fix else ""))
+    check("git installed", shutil.which("git"))
+    check("gh installed", shutil.which("gh"))
+    check("gh logged in", bool(gh_logins()), "gh auth login",
+          fixer=lambda: run(["gh", "auth", "login"]))
+    accounts = load_accounts()
+    if not accounts and fix:
+        for login in gh_logins():
+            accounts.append(detect_account(login, interactive=False))
+        if accounts:
+            save_accounts(accounts)
+            print(f"  ✓ Discovered {len(accounts)} account(s) from gh")
+    check("accounts configured", bool(accounts), "ghw add <login>")
+    for a in accounts:
+        check(f"{a['login']}: token", bool(gh_token(a["login"])),
+              "gh auth login --user " + a["login"],
+              fixer=lambda a=a: run(["gh", "auth", "login", "--user", a["login"]]))
+        if fix and (not a.get("ssh_key") or not Path(a.get("ssh_key", "")).exists()):
+            try:
+                ensure_ssh(a)
+            except SystemExit:
+                pass
+        elif a.get("ssh_key"):
+            check(f"{a['login']}: ssh key exists", Path(a["ssh_key"]).exists(), a["ssh_key"])
+        if a.get("ssh_host"):
+            check(f"{a['login']}: ssh host in ~/.ssh/config",
+                  (Path.home() / ".ssh" / "config").exists()
+                  and a["ssh_host"] in (Path.home() / ".ssh" / "config").read_text(),
+                  fixer=lambda a=a: ensure_ssh_host_block(a))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_completion(shell):
+    cmds = " ".join(sorted(GIT_OPS | GH_OPS | {
+        "add", "remove", "list", "switch", "setup-ssh", "status", "doctor",
+        "whoami", "default", "pin", "unpin", "sync", "fork", "completion"}))
+    if shell == "bash":
+        print(f"""_ghw() {{
+  local cur="${{COMP_WORDS[COMP_CWORD]}}"
+  COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+}}
+complete -F _ghw ghw""")
+    elif shell == "zsh":
+        print(f"""#compdef ghw
+_ghw() {{
+  local -a cmds; cmds=({cmds})
+  _describe 'ghw' cmds
+}}
+_ghw""")
+    else:
+        die(f"unsupported shell: {shell} (bash|zsh)")
+
+
+def cmd_default(login=None):
+    accounts = load_accounts()
+    if not login:
+        idx = menu("Default account (used when no repo pin)", accounts)
+        if idx is None:
+            return
+        login = accounts[idx]["login"]
+    if not get_account(login, accounts):
+        die(f"unknown account '{login}'")
+    state = load_state(); state["default"] = login; save_state(state)
+    print(f"Default account: {login}")
+
+
+def cmd_pin(login=None):
+    if not run(["git", "rev-parse", "--git-dir"], capture=True).returncode == 0:
+        die("not a git repository")
+    if not login:
+        idx = menu("Pin account for this repo", load_accounts())
+        if idx is None:
+            return
+        login = load_accounts()[idx]["login"]
+    if not get_account(login):
+        die(f"unknown account '{login}'")
+    run(["git", "config", "--local", "ghw.account", login], check=True)
+    print(f"Pinned {login} for this repo (git config ghw.account)")
+
+
+def cmd_unpin():
+    run(["git", "config", "--local", "--unset", "ghw.account"], capture=True)
+    print("Repo pin cleared")
+
+
+def _remote_owner_repo():
+    r = run(["git", "remote", "get-url", "origin"], capture=True)
+    if r.returncode:
+        return None
+    m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", r.stdout.strip())
+    return m.group(1) if m else None
+
+
+def suggest_account_for_repo(owner_repo):
+    """Probe each account's token against the repo; return those with access."""
+    good = []
+    for a in load_accounts():
+        env = build_env(a)
+        if not env.get("GH_TOKEN"):
+            continue
+        r = run(["gh", "api", f"repos/{owner_repo}", "--jq", ".permissions"],
+                env=env, capture=True)
+        if r.returncode == 0:
+            good.append(a)
+    return good
+
+
+def cmd_sync(as_login, no_ask, skip_ssh):
+    acct = resolve_account(as_login, no_ask)
+    state = load_state(); state["last"] = acct["login"]; save_state(state)
+    if run_git(acct, ["fetch", "upstream"], skip_ssh=skip_ssh) != 0:
+        print("No 'upstream' remote - adding it from origin's parent?")
+        idx = menu("Add upstream remote?", ["Yes", "No"])
+        if idx == 0:
+            repo = _remote_owner_repo()
+            if repo:
+                run_git(acct, ["remote", "add", "upstream",
+                               f"git@github.com:{repo}.git"], skip_ssh=skip_ssh)
+                run_git(acct, ["fetch", "upstream"], skip_ssh=skip_ssh)
+    branch = run(["git", "branch", "--show-current"], capture=True).stdout.strip()
+    if branch:
+        return run_git(acct, ["rebase", f"upstream/{branch}"], skip_ssh=skip_ssh)
+    return 0
+
+
+def cmd_fork(as_login, no_ask):
+    acct = resolve_account(as_login, no_ask)
+    return run_gh(acct, ["repo", "fork", "--remote", "--remote-name", "upstream"])
+
+
+def cmd_whoami(as_login, no_ask):
+    acct = resolve_account(as_login, no_ask)
+    env = build_env(acct)
+    r = run(["gh", "api", "user", "--jq", ".login"], env=env, capture=True)
+    print(r.stdout.strip() or acct["login"])
+
+
+# ---------------------------------------------------------------- interactive UI
+
+def interactive():
+    """`ghw` with no args: guided menus, no commands to memorize."""
+    while True:
+        state = load_state()
+        accounts = load_accounts()
+        if not accounts:
+            print("\nNo accounts yet - let's discover them from gh…")
+            for login in gh_logins():
+                accounts.append(detect_account(login, interactive=False))
+            if accounts:
+                save_accounts(accounts)
+            else:
+                print("No gh sessions found. Run: gh auth login")
+                return
+        pin = repo_pinned_account()
+        header = (f"ghw  •  {len(accounts)} account(s)"
+                  + (f"  •  repo pin: {pin}" if pin else "")
+                  + (f"  •  default: {state.get('default')}" if state.get("default") else ""))
+        idx = menu(header, ["Git: pull / push / fetch / clone / commit",
+                            "GitHub: PR / issue / repo / API",
+                            "Accounts…", "Settings…", "Quit"])
+        if idx is None or idx == 4:
+            return
+        if idx == 0:
+            _menu_git()
+        elif idx == 1:
+            _menu_gh()
+        elif idx == 2:
+            _menu_accounts()
+        elif idx == 3:
+            _menu_settings()
+
+
+def _menu_git():
+    ops = ["pull", "push", "fetch", "clone", "commit", "status", "log",
+           "branch", "sync (upstream rebase)", "fork", "Back"]
+    idx = menu("Git operation", ops)
+    if idx is None or idx == len(ops) - 1:
+        return
+    op = ops[idx]
+    if op == "status" or op == "log" or op == "branch":
+        subprocess.run(["git", op]); return
+    if op == "clone":
+        url = ask("Repository URL (git@github.com:owner/repo.git): ")
+        if url:
+            acct = pick_account(load_accounts())
+            run_git(acct, ["clone", url])
+        return
+    if op == "commit":
+        msg = ask("Commit message: ")
+        if msg:
+            acct = pick_account(load_accounts())
+            run_git(acct, ["commit", "-m", msg])
+        return
+    if op == "sync (upstream rebase)":
+        cmd_sync(None, False, False); return
+    if op == "fork":
+        cmd_fork(None, False); return
+    acct = pick_account(load_accounts())
+    run_git(acct, [op])
+
+
+def cmd_repo_create(acct, name=None, visibility=None, description=None):
+    """Create a GitHub repo for `acct` (gh repo create), then optionally
+    init the current directory and push it."""
+    if not name:
+        name = ask("Repository name: ")
+    if not name:
+        return 1
+    if not visibility:
+        vi = menu("Visibility", ["Public", "Private"])
+        if vi is None:
+            return 1
+        visibility = "public" if vi == 0 else "private"
+    if description is None:
+        description = ask("Description (Enter to skip): ")
+    args = ["repo", "create", name, f"--{visibility}"]
+    if description:
+        args += ["--description", description]
+    if run_gh(acct, args) != 0:
+        return 1
+    full = f"{acct['login']}/{name}"
+    print(f"Created https://github.com/{full}")
+    ans = ask(f"Init git here and push current directory? [y/N] ")
+    if ans and ans.lower() == "y":
+        if run(["git", "rev-parse", "--git-dir"], capture=True).returncode:
+            subprocess.run(["git", "init", "-b", "main"])
+        run(["git", "remote", "add", "origin",
+             f"git@github.com:{full}.git"], capture=True)
+        subprocess.run(["git", "add", "-A"])
+        if run_git(acct, ["commit", "-m", f"Initial commit ({full})"]) == 0:
+            return run_git(acct, ["push", "-u", "origin", "main"])
+    return 0
+
+
+def _menu_gh():
+    ops = ["pr list", "pr create", "issue list", "issue create",
+           "repo view", "repo create", "api user", "Back"]
+    idx = menu("GitHub operation", ops)
+    if idx is None or idx == len(ops) - 1:
+        return
+    acct = pick_account(load_accounts())
+    parts = ops[idx].split()
+    if parts[0] == "pr" and parts[1] == "create":
+        msg = ask("PR title (empty = use commit messages): ")
+        args = ["pr", "create", "--fill"] if not msg else \
+            ["pr", "create", "--title", msg, "--fill-first"]
+        run_gh(acct, args)
+    elif parts[0] == "issue" and parts[1] == "create":
+        title = ask("Issue title: ")
+        if title:
+            run_gh(acct, ["issue", "create", "--title", title])
+    elif parts[0] == "repo" and parts[1] == "create":
+        cmd_repo_create(acct)
+    else:
+        run_gh(acct, parts)
+
+
+def _menu_accounts():
+    while True:
+        accounts = load_accounts()
+        items = [f"{a['login']}  (token {'✓' if gh_token(a['login']) else '✗'})"
+                 for a in accounts]
+        items += ["Add account…", "Remove account…", "Setup SSH for account…",
+                  "Switch active gh account…", "Back"]
+        idx = menu("Accounts", items)
+        if idx is None or idx == len(items) - 1:
+            return
+        if idx < len(accounts):
+            acct = accounts[idx]
+            sub = menu(f"{acct['login']}", ["Setup SSH", "Switch to active",
+                                            "Remove", "Back"])
+            if sub == 0:
+                ensure_ssh(acct)
+            elif sub == 1:
+                cmd_switch(acct["login"])
+            elif sub == 2:
+                if ask(f"Remove {acct['login']}? [y/N] ").lower() == "y":
+                    cmd_remove(acct["login"])
+            continue
+        action = idx - len(accounts)
+        if action == 0:
+            login = ask("GitHub login to add: ")
+            if login:
+                cmd_add(login)
+        elif action == 1:
+            if accounts:
+                j = menu("Remove which account?", accounts)
+                if j is not None:
+                    cmd_remove(accounts[j]["login"])
+        elif action == 2:
+            if accounts:
+                j = menu("Setup SSH for which account?", accounts)
+                if j is not None:
+                    ensure_ssh(accounts[j])
+        elif action == 3:
+            if accounts:
+                j = menu("Switch active gh account to", accounts)
+                if j is not None:
+                    cmd_switch(accounts[j]["login"])
+
+
+def _menu_settings():
+    while True:
+        state = load_state()
+        idx = menu("Settings", [
+            f"Set default account (now: {state.get('default') or 'none'})",
+            f"Pin account for this repo (now: {repo_pinned_account() or 'none'})",
+            "Clear repo pin",
+            "Doctor (check health)",
+            "Doctor --fix",
+            "Back"])
+        if idx is None or idx == 5:
+            return
+        if idx == 0:
+            cmd_default()
+        elif idx == 1:
+            cmd_pin()
+        elif idx == 2:
+            cmd_unpin()
+        elif idx == 3:
+            cmd_doctor()
+        elif idx == 4:
+            cmd_doctor(fix=True)
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Global flags before the subcommand.
+    as_login, no_ask, skip_ssh = None, False, False
+    while argv and argv[0] in ("--as", "--no-ask", "-a", "--skip-ssh"):
+        if argv[0] in ("--as", "-a"):
+            if len(argv) < 2:
+                die("--as needs a login")
+            as_login = argv[1]; argv = argv[2:]
+        elif argv[0] == "--skip-ssh":
+            skip_ssh = True; argv = argv[1:]
+        else:
+            no_ask = True; argv = argv[1:]
+    if not argv:
+        if sys.stdin.isatty():
+            interactive(); return 0
+        print(__doc__.strip()); return 0
+    if argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return 0
+    cmd, rest = argv[0], argv[1:]
+
+    if cmd == "add":
+        if not rest: die("usage: ghw add <login> [--non-interactive] "
+                         "[--name N] [--email E] [--ssh-key PATH] [--ssh-host H]")
+        overrides, non_interactive = {}, "--non-interactive" in rest
+        for flag, key in (("--name", "name"), ("--email", "email"),
+                          ("--ssh-key", "ssh_key"), ("--ssh-host", "ssh_host")):
+            if flag in rest:
+                i = rest.index(flag)
+                if i + 1 < len(rest):
+                    overrides[key] = rest[i + 1]
+        if overrides:
+            non_interactive = True
+        cmd_add(rest[0], non_interactive=non_interactive, overrides=overrides)
+    elif cmd == "remove":
+        if not rest: die("usage: ghw remove <login>")
+        cmd_remove(rest[0])
+    elif cmd in ("list", "ls"):
+        cmd_list()
+    elif cmd == "switch":
+        if not rest: die("usage: ghw switch <login>")
+        cmd_switch(rest[0])
+    elif cmd == "setup-ssh":
+        if not rest: die("usage: ghw setup-ssh <login>")
+        acct = get_account(rest[0])
+        if not acct:
+            die(f"unknown account '{rest[0]}' - run: ghw add {rest[0]}")
+        ensure_ssh(acct, interactive=True)
+        print(f"SSH ready for {acct['login']}")
+    elif cmd == "default":
+        cmd_default(rest[0] if rest else None)
+    elif cmd == "pin":
+        cmd_pin(rest[0] if rest else None)
+    elif cmd == "unpin":
+        cmd_unpin()
+    elif cmd == "sync":
+        return cmd_sync(as_login, no_ask, skip_ssh)
+    elif cmd == "fork":
+        return cmd_fork(as_login, no_ask)
+    elif cmd == "create":
+        # ghw create <name> [--private|--public] [--description TEXT]
+        if not rest: die("usage: ghw create <name> [--private|--public] [--description TEXT]")
+        vis = "private" if "--private" in rest else "public"
+        desc = None
+        if "--description" in rest:
+            i = rest.index("--description")
+            if i + 1 < len(rest):
+                desc = rest[i + 1]
+        return cmd_repo_create(resolve_account(as_login, no_ask), rest[0], vis, desc)
+    elif cmd == "completion":
+        if not rest: die("usage: ghw completion bash|zsh")
+        cmd_completion(rest[0])
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "doctor":
+        cmd_doctor(fix="--fix" in rest)
+    elif cmd == "whoami":
+        cmd_whoami(as_login, no_ask)
+    elif cmd in GIT_OPS:
+        acct = resolve_account(as_login, no_ask) if cmd in GIT_NEEDS_ACCOUNT else None
+        if acct is None:
+            return subprocess.run(["git"] + argv).returncode
+        state = load_state(); state["last"] = acct["login"]; save_state(state)
+        return run_git(acct, argv, skip_ssh=skip_ssh)
+    elif cmd in GH_OPS:
+        acct = resolve_account(as_login, no_ask)
+        state = load_state(); state["last"] = acct["login"]; save_state(state)
+        return run_gh(acct, argv)
+    else:
+        # Unknown: assume git if it looks like a git command, else gh.
+        r = run(["git", cmd, "--help"], capture=True)
+        if r.returncode == 0:
+            acct = resolve_account(as_login, no_ask)
+            return run_git(acct, argv, skip_ssh=skip_ssh)
+        acct = resolve_account(as_login, no_ask)
+        return run_gh(acct, argv)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
