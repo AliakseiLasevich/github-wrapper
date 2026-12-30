@@ -240,10 +240,71 @@ def _erase(n):
     sys.stdout.flush()
 
 
-def menu(title, items, default=0):
+def header_lines():
+    """Boxed banner: ghw title + account summary."""
+    state = load_state()
+    parts = [f"{len(load_accounts())} account(s)"]
+    if state.get("default"):
+        parts.append(f"default: {state['default']}")
+    if state.get("last"):
+        parts.append(f"last: {state['last']}")
+    pin = repo_pinned_account()
+    if pin:
+        parts.append(f"pin: {pin}")
+    width = 54
+    def row(text=""):
+        return "│ " + text.ljust(width - 4) + " │"
+    return ["╭" + "─" * (width - 2) + "╮",
+            row("ghw · multi-account GitHub wrapper"),
+            row("   ".join(parts)),
+            "╰" + "─" * (width - 2) + "╯"]
+
+
+def repo_info():
+    """Current git repo context, or None outside a repo."""
+    if run(["git", "rev-parse", "--is-inside-work-tree"],
+           capture=True).returncode:
+        return None
+    branch = run(["git", "branch", "--show-current"], capture=True).stdout.strip()
+    if not branch:
+        branch = "detached@" + run(
+            ["git", "rev-parse", "--short", "HEAD"], capture=True).stdout.strip()
+    repo = "local"
+    r = run(["git", "remote", "get-url", "origin"], capture=True)
+    if r.returncode == 0:
+        m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", r.stdout.strip())
+        if m:
+            repo = m.group(1)
+    dirty = len(run(["git", "status", "--porcelain"],
+                    capture=True).stdout.splitlines())
+    ahead = behind = 0
+    r = run(["git", "rev-list", "--count", "@{u}..HEAD"], capture=True)
+    if r.returncode == 0:
+        ahead = int(r.stdout.strip() or 0)
+    r = run(["git", "rev-list", "--count", "HEAD..@{u}"], capture=True)
+    if r.returncode == 0:
+        behind = int(r.stdout.strip() or 0)
+    return {"repo": repo, "branch": branch, "dirty": dirty,
+            "ahead": ahead, "behind": behind}
+
+
+def footer_lines():
+    """Status bar: repo / branch / dirty / ahead-behind, or not-a-repo."""
+    info = repo_info()
+    if not info:
+        return ["─" * 54, "  not a git repository"]
+    text = f"  repo: {info['repo']}  ·  branch: {info['branch']}"
+    text += f"  ·  {info['dirty']} changed" if info["dirty"] else "  ·  clean"
+    if info["ahead"] or info["behind"]:
+        text += f"  ·  ↑{info['ahead']} ↓{info['behind']}"
+    return ["─" * 54, text]
+
+
+def menu(title, items, default=0, header=None, footer=None):
     """Arrow-key menu. Returns chosen index, or None on q/Esc/Ctrl-C.
 
     items: list of (label, value) or plain strings.
+    header/footer: optional pre-rendered line blocks shown above/below.
     Falls back to a numbered prompt when stdin is not a TTY.
     """
     labels = [it[0] if isinstance(it, tuple) else it for it in items]
@@ -264,10 +325,16 @@ def menu(title, items, default=0):
     idx = max(0, min(default, len(labels) - 1))
     prev = 0  # lines drawn by the previous render
     while True:
-        lines = ["", title]
+        lines = list(header or [])
+        if header:
+            lines.append("")
+        lines.append(title)
         lines += [f"  {'▸ ' if i == idx else '  '}{label}"
                   for i, label in enumerate(labels)]
         lines.append("  ↑/↓ to move, Enter to choose, q to quit")
+        if footer:
+            lines.append("")
+            lines += footer
         prev = _draw(lines, prev)
         try:
             key = _read_key()
@@ -311,7 +378,7 @@ def pick_account(accounts, prompt="Which account?"):
     default = next((i for i, a in enumerate(accounts)
                     if a["login"] == state.get("last")), 0)
     idx = menu(prompt, [(f"{a['login']}" + (f"  ({a.get('email')})" if a.get("email") else ""), a)
-                        for a in accounts], default=default)
+                        for a in accounts], default=default, footer=footer_lines())
     if idx is None:
         sys.exit(0)
     return accounts[idx]
@@ -893,13 +960,10 @@ def interactive():
             else:
                 print("No gh sessions found. Run: gh auth login")
                 return
-        pin = repo_pinned_account()
-        header = (f"ghw  •  {len(accounts)} account(s)"
-                  + (f"  •  repo pin: {pin}" if pin else "")
-                  + (f"  •  default: {state.get('default')}" if state.get("default") else ""))
-        idx = menu(header, ["Git: pull / push / fetch / clone / commit",
-                            "GitHub: PR / issue / repo / API",
-                            "Accounts…", "Settings…", "Quit"])
+        idx = menu("Main menu", ["Git: pull / push / fetch / clone / commit",
+                             "GitHub: PR / issue / repo / API",
+                             "Accounts…", "Settings…", "Quit"],
+                   header=header_lines(), footer=footer_lines())
         if idx is None or idx == 4:
             return
         if idx == 0:
@@ -915,7 +979,7 @@ def interactive():
 def _menu_git():
     ops = ["pull", "push", "fetch", "clone", "commit", "status", "log",
            "branch", "sync (upstream rebase)", "fork", "Back"]
-    idx = menu("Git operation", ops)
+    idx = menu("Git operation", ops, footer=footer_lines())
     if idx is None or idx == len(ops) - 1:
         return
     op = ops[idx]
@@ -977,7 +1041,7 @@ def cmd_repo_create(acct, name=None, visibility=None, description=None):
 def _menu_gh():
     ops = ["pr list", "pr create", "issue list", "issue create",
            "repo view", "repo create", "api user", "Back"]
-    idx = menu("GitHub operation", ops)
+    idx = menu("GitHub operation", ops, footer=footer_lines())
     if idx is None or idx == len(ops) - 1:
         return
     acct = pick_account(load_accounts())
@@ -1004,7 +1068,7 @@ def _menu_accounts():
                  for a in accounts]
         items += ["Add account…", "Remove account…", "Setup SSH for account…",
                   "Switch active gh account…", "Back"]
-        idx = menu("Accounts", items)
+        idx = menu("Accounts", items, footer=footer_lines())
         if idx is None or idx == len(items) - 1:
             return
         if idx < len(accounts):
@@ -1050,7 +1114,7 @@ def _menu_settings():
             "Clear repo pin",
             "Doctor (check health)",
             "Doctor --fix",
-            "Back"])
+            "Back"], footer=footer_lines())
         if idx is None or idx == 5:
             return
         if idx == 0:
