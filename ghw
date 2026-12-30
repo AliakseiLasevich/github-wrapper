@@ -300,8 +300,11 @@ def footer_lines():
     return ["─" * 54, text]
 
 
+BACK = -1  # menu() return value on Backspace (go to previous menu)
+
+
 def menu(title, items, default=0, header=None, footer=None):
-    """Arrow-key menu. Returns chosen index, or None on q/Esc/Ctrl-C.
+    """Arrow-key menu. Returns chosen index, None on q/Esc/Ctrl-C, BACK on ⌫.
 
     items: list of (label, value) or plain strings.
     header/footer: optional pre-rendered line blocks shown above/below.
@@ -319,6 +322,8 @@ def menu(title, items, default=0, header=None, footer=None):
                 print(); return None
             if ans == "q":
                 return None
+            if ans in ("b", "back"):
+                return BACK
             if ans.isdigit() and 1 <= int(ans) <= len(labels):
                 return int(ans) - 1
             print("  Invalid choice, try again.")
@@ -331,7 +336,7 @@ def menu(title, items, default=0, header=None, footer=None):
         lines.append(title)
         lines += [f"  {'▸ ' if i == idx else '  '}{label}"
                   for i, label in enumerate(labels)]
-        lines.append("  ↑/↓ to move, Enter to choose, q to quit")
+        lines.append("  ↑/↓ move · Enter choose · ⌫ back · q quit")
         if footer:
             lines.append("")
             lines += footer
@@ -346,6 +351,8 @@ def menu(title, items, default=0, header=None, footer=None):
             idx = (idx + 1) % len(labels)
         elif key in ("\r", "\n"):
             _erase(prev); return idx
+        elif key in ("\x7f", "\x08"):
+            _erase(prev); return BACK
         elif key in ("q", "Q", "ESC", "\x03"):
             _erase(prev); return None
         elif key.isdigit() and 1 <= int(key) <= len(labels):
@@ -379,7 +386,7 @@ def pick_account(accounts, prompt="Which account?"):
                     if a["login"] == state.get("last")), 0)
     idx = menu(prompt, [(f"{a['login']}" + (f"  ({a.get('email')})" if a.get("email") else ""), a)
                         for a in accounts], default=default, footer=footer_lines())
-    if idx is None:
+    if idx is None or idx == BACK:
         sys.exit(0)
     return accounts[idx]
 
@@ -688,7 +695,7 @@ def run_git(acct, args, skip_ssh=False):
                 for a in good:
                     print(f"  • {a['login']}")
                 idx = menu("Retry with another account?", good + ["Cancel"])
-                if idx is not None and idx < len(good):
+                if idx is not None and idx != BACK and idx < len(good):
                     other = good[idx]
                     print(f"Retrying as {other['login']}…")
                     return run_git(other, args, skip_ssh=skip_ssh)
@@ -864,7 +871,7 @@ def cmd_default(login=None):
     accounts = load_accounts()
     if not login:
         idx = menu("Default account (used when no repo pin)", accounts)
-        if idx is None:
+        if idx is None or idx == BACK:
             return
         login = accounts[idx]["login"]
     if not get_account(login, accounts):
@@ -878,7 +885,7 @@ def cmd_pin(login=None):
         die("not a git repository")
     if not login:
         idx = menu("Pin account for this repo", load_accounts())
-        if idx is None:
+        if idx is None or idx == BACK:
             return
         login = load_accounts()[idx]["login"]
     if not get_account(login):
@@ -964,7 +971,7 @@ def interactive():
                              "GitHub: PR / issue / repo / API",
                              "Accounts…", "Settings…", "Quit"],
                    header=header_lines(), footer=footer_lines())
-        if idx is None or idx == 4:
+        if idx is None or idx == BACK or idx == 4:
             return
         if idx == 0:
             _menu_git()
@@ -980,7 +987,7 @@ def _menu_git():
     ops = ["pull", "push", "fetch", "clone", "commit", "status", "log",
            "branch", "sync (upstream rebase)", "fork", "Back"]
     idx = menu("Git operation", ops, footer=footer_lines())
-    if idx is None or idx == len(ops) - 1:
+    if idx is None or idx == BACK or idx == len(ops) - 1:
         return
     op = ops[idx]
     if op == "status" or op == "log" or op == "branch":
@@ -1014,7 +1021,7 @@ def cmd_repo_create(acct, name=None, visibility=None, description=None):
         return 1
     if not visibility:
         vi = menu("Visibility", ["Public", "Private"])
-        if vi is None:
+        if vi is None or vi == BACK:
             return 1
         visibility = "public" if vi == 0 else "private"
     if description is None:
@@ -1042,7 +1049,7 @@ def _menu_gh():
     ops = ["pr list", "pr create", "issue list", "issue create",
            "repo view", "repo create", "api user", "Back"]
     idx = menu("GitHub operation", ops, footer=footer_lines())
-    if idx is None or idx == len(ops) - 1:
+    if idx is None or idx == BACK or idx == len(ops) - 1:
         return
     acct = pick_account(load_accounts())
     parts = ops[idx].split()
@@ -1069,7 +1076,7 @@ def _menu_accounts():
         items += ["Add account…", "Remove account…", "Setup SSH for account…",
                   "Switch active gh account…", "Back"]
         idx = menu("Accounts", items, footer=footer_lines())
-        if idx is None or idx == len(items) - 1:
+        if idx is None or idx == BACK or idx == len(items) - 1:
             return
         if idx < len(accounts):
             acct = accounts[idx]
@@ -1091,17 +1098,17 @@ def _menu_accounts():
         elif action == 1:
             if accounts:
                 j = menu("Remove which account?", accounts)
-                if j is not None:
+                if j is not None and j != BACK:
                     cmd_remove(accounts[j]["login"])
         elif action == 2:
             if accounts:
                 j = menu("Setup SSH for which account?", accounts)
-                if j is not None:
+                if j is not None and j != BACK:
                     ensure_ssh(accounts[j])
         elif action == 3:
             if accounts:
                 j = menu("Switch active gh account to", accounts)
-                if j is not None:
+                if j is not None and j != BACK:
                     cmd_switch(accounts[j]["login"])
 
 
@@ -1115,7 +1122,7 @@ def _menu_settings():
             "Doctor (check health)",
             "Doctor --fix",
             "Back"], footer=footer_lines())
-        if idx is None or idx == 5:
+        if idx is None or idx == BACK or idx == 5:
             return
         if idx == 0:
             cmd_default()
