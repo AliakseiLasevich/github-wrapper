@@ -240,6 +240,53 @@ def _erase(n):
     sys.stdout.flush()
 
 
+C_RESET = "\x1b[0m"
+C_BOLD = "\x1b[1m"
+C_DIM = "\x1b[2m"
+C_CYAN = "\x1b[36m"
+C_GREEN = "\x1b[32m"
+C_YELLOW = "\x1b[33m"
+C_MAGENTA = "\x1b[35m"
+
+ICONS = {
+    "pull": "⤓", "push": "⤒", "fetch": "↻", "clone": "⎘", "commit": "✎",
+    "status": "✓", "log": "☰", "branch": "⎇",
+    "sync (upstream rebase)": "⟳", "fork": "⑂", "Back": "←",
+    "pr list": "⑂", "pr create": "⑂", "issue list": "⚠", "issue create": "⚠",
+    "repo view": "▣", "repo create": "▣", "api user": "⌘",
+    "Git: pull / push / fetch / clone / commit": "⎇",
+    "GitHub: PR / issue / repo / API": "⌘",
+    "Accounts…": "⚿", "Settings…": "⚙", "Quit": "⏻",
+    "Add account…": "+", "Remove account…": "−",
+    "Setup SSH for account…": "🔑", "Switch active gh account…": "⇄",
+    "Setup SSH": "🔑", "Switch to active": "⇄", "Remove": "−",
+    "Clear repo pin": "⌖", "Doctor (check health)": "✓",
+    "Doctor --fix": "⚒", "Public": "○", "Private": "🔒",
+    "Yes": "✓", "No": "✗", "Yes, use HTTPS": "✓", "No, keep SSH": "✗",
+    "Cancel": "✗", "Main menu": "⌂",
+}
+
+
+def _label(it):
+    if isinstance(it, tuple):
+        return it[0]
+    if isinstance(it, dict) and "login" in it:
+        return it["login"]
+    return it
+
+
+def _icon_for(it, label):
+    if isinstance(it, dict) or (isinstance(it, tuple) and isinstance(it[1], dict)):
+        return "⚿"
+    if label in ICONS:
+        return ICONS[label]
+    if label.startswith("Set default account"):
+        return "★"
+    if label.startswith("Pin account"):
+        return "⌖"
+    return "•"
+
+
 def header_lines():
     """Boxed banner: ghw title + account summary."""
     state = load_state()
@@ -254,10 +301,11 @@ def header_lines():
     width = 54
     def row(text=""):
         return "│ " + text.ljust(width - 4) + " │"
-    return ["╭" + "─" * (width - 2) + "╮",
-            row("ghw · multi-account GitHub wrapper"),
+    box = f"{C_BOLD}{C_CYAN}"
+    return [f"{box}╭" + "─" * (width - 2) + f"╮{C_RESET}",
+            f"{box}" + row("ghw · multi-account GitHub wrapper") + C_RESET,
             row("   ".join(parts)),
-            "╰" + "─" * (width - 2) + "╯"]
+            f"{box}╰" + "─" * (width - 2) + f"╯{C_RESET}"]
 
 
 def repo_info():
@@ -292,12 +340,17 @@ def footer_lines():
     """Status bar: repo / branch / dirty / ahead-behind, or not-a-repo."""
     info = repo_info()
     if not info:
-        return ["─" * 54, "  not a git repository"]
-    text = f"  repo: {info['repo']}  ·  branch: {info['branch']}"
-    text += f"  ·  {info['dirty']} changed" if info["dirty"] else "  ·  clean"
+        return [f"{C_DIM}" + "─" * 54 + C_RESET,
+                f"{C_DIM}  not a git repository{C_RESET}"]
+    text = (f"  repo: {C_BOLD}{C_GREEN}{info['repo']}{C_RESET}"
+            f"  ·  branch: {C_BOLD}{C_CYAN}{info['branch']}{C_RESET}")
+    if info["dirty"]:
+        text += f"  ·  {C_YELLOW}{info['dirty']} changed{C_RESET}"
+    else:
+        text += f"  ·  {C_GREEN}clean{C_RESET}"
     if info["ahead"] or info["behind"]:
         text += f"  ·  ↑{info['ahead']} ↓{info['behind']}"
-    return ["─" * 54, text]
+    return [f"{C_DIM}" + "─" * 54 + C_RESET, text]
 
 
 BACK = -1  # menu() return value on Backspace (go to previous menu)
@@ -310,7 +363,7 @@ def menu(title, items, default=0, header=None, footer=None):
     header/footer: optional pre-rendered line blocks shown above/below.
     Falls back to a numbered prompt when stdin is not a TTY.
     """
-    labels = [it[0] if isinstance(it, tuple) else it for it in items]
+    labels = [_label(it) for it in items]
     if not sys.stdin.isatty():
         print(f"\n{title}")
         for i, label in enumerate(labels, 1):
@@ -333,10 +386,14 @@ def menu(title, items, default=0, header=None, footer=None):
         lines = list(header or [])
         if header:
             lines.append("")
-        lines.append(title)
-        lines += [f"  {'▸ ' if i == idx else '  '}{label}"
-                  for i, label in enumerate(labels)]
-        lines.append("  ↑/↓ move · Enter choose · ⌫ back · q quit")
+        lines.append(f"{C_BOLD}{C_MAGENTA}{title}{C_RESET}")
+        for i, (it, label) in enumerate(zip(items, labels)):
+            icon = _icon_for(it, label)
+            if i == idx:
+                lines.append(f"{C_BOLD}{C_CYAN}▸ {icon} {label}{C_RESET}")
+            else:
+                lines.append(f"  {icon} {label}")
+        lines.append(f"{C_DIM}  ↑/↓ move · Enter choose · ⌫ back · q quit{C_RESET}")
         if footer:
             lines.append("")
             lines += footer
@@ -1071,7 +1128,7 @@ def _menu_gh():
 def _menu_accounts():
     while True:
         accounts = load_accounts()
-        items = [f"{a['login']}  (token {'✓' if gh_token(a['login']) else '✗'})"
+        items = [(f"{a['login']}  (token {'✓' if gh_token(a['login']) else '✗'})", a)
                  for a in accounts]
         items += ["Add account…", "Remove account…", "Setup SSH for account…",
                   "Switch active gh account…", "Back"]
